@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 from core.agent.behaviors.conversation import ConversationBehavior
 from core.agent.contracts import (
@@ -12,16 +11,18 @@ from core.agent.contracts import (
     AgentObservationType,
     AgentRunRequestEventData,
     AgentStepResult,
+    FailEffect,
     FinishEffect,
     MemoryQueryEffect,
     ReplyEffect,
 )
-from core.agent.deliveries.memory import MemoryQueryBinding
+from core.agent.deliveries.memory import MemoryDelivery, MemoryQueryBinding
 from core.agent.deliveries.reply import ReplyBinding
+from core.agent.dispatcher import AgentDispatcher
 from core.agent.interaction import InteractionPolicy
 from core.agent.interaction_flow import InteractionFlow
 from core.agent.run_flow import RunFlow
-from core.agent.runtime import AgentTransition
+from core.agent.runtime import AgentRuntime
 from core.agent.state import ConversationState
 from core.common import (
     Content, InteractionSignals, OutputRoute, SceneInfo, SceneType, SourceInfo,
@@ -62,22 +63,18 @@ class StubResponder:
         return ModelResponse(text="你好", model="test-model")
 
 
-class StubRuntime:
-    def __init__(self, transition: AgentTransition) -> None:
-        self.transition = transition
-        self.requests: list[object] = []
-
-    async def start(self, request: object) -> AgentTransition:
-        self.requests.append(request)
-        return self.transition
-
-
-class StubDispatcher:
+class RecordingBehavior:
     def __init__(self) -> None:
-        self.transitions: list[AgentTransition] = []
+        self.observations: list[AgentObservation] = []
 
-    def dispatch(self, flow: RecordingFlow, transition: AgentTransition) -> None:
-        self.transitions.append(transition)
+    async def step(self, state: object, observation: AgentObservation) -> AgentStepResult:
+        self.observations.append(observation)
+        if observation.kind is AgentObservationType.STARTED:
+            return AgentStepResult(state, (
+                MemoryQueryEffect(query="偏好", request_key="preferences"),
+                MemoryQueryEffect(query="计划", request_key="plans"),
+            ))
+        return AgentStepResult(state, (FinishEffect(),) if len(self.observations) == 3 else ())
 
 
 def _prepared(
@@ -192,7 +189,7 @@ class ConversationBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.effects), 1)
         effect = result.effects[0]
         self.assertIsInstance(effect, MemoryQueryEffect)
-        self.assertEqual(effect, MemoryQueryEffect(query="你好"))
+        self.assertEqual(effect, MemoryQueryEffect(query="你好", request_key="context_memories"))
         self.assertEqual(result.next_state, state)
 
     async def test_empty_memory_result_continues_to_semantic_reply(self) -> None:
@@ -213,6 +210,7 @@ class ConversationBehaviorTests(unittest.IsolatedAsyncioTestCase):
             AgentObservation(
                 kind=AgentObservationType.EXTERNAL_RESULT,
                 payload=memory_result,
+                request_key="context_memories",
             ),
         )
 
@@ -247,6 +245,7 @@ class ConversationBehaviorTests(unittest.IsolatedAsyncioTestCase):
             state,
             AgentObservation(
                 kind=AgentObservationType.EXTERNAL_RESULT, payload=memory_result,
+                request_key="context_memories",
             ),
         )
 
@@ -275,6 +274,7 @@ class ConversationBehaviorTests(unittest.IsolatedAsyncioTestCase):
             AgentObservation(
                 kind=AgentObservationType.EXTERNAL_RESULT,
                 payload=failure, resolution_status="failed",
+                request_key="context_memories",
             ),
         )
 
@@ -287,27 +287,84 @@ class ConversationBehaviorTests(unittest.IsolatedAsyncioTestCase):
             FinishEffect(),
         ))
 
+    async def test_unrelated_query_must_not_trigger_conversation_reply(self) -> None:
+        responder = StubResponder()
+        state = _state()
+        payload = MemoryQueryResult(
+            query_id="other_query", memory_space_id="sena", user_id="user_1",
+            session_id="session_1", group_id="", memories=[],
+        )
+        for key in (None, "other_memories"):
+            with self.subTest(request_key=key):
+                result = await ConversationBehavior(responder).step(
+                    state, AgentObservation(
+                        kind=AgentObservationType.EXTERNAL_RESULT,
+                        payload=payload, request_key=key,
+                    ),
+                )
+
+                self.assertEqual(result.next_state, state)
+                self.assertEqual(responder.messages, ())
+                failure, = result.effects
+                self.assertIsInstance(failure, FailEffect)
+                self.assertEqual(failure.code, "observation_unsupported")
+
 
 class RunFlowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_run_request_is_started_then_dispatched(self) -> None:
+    async def test_run_dispatches_queries_and_routes_out_of_order_results_by_key(self) -> None:
+        prepared = _prepared()
         request = AgentRunRequestEventData(
             run_id="run_1",
-            session_id="session_1",
+            session_id=prepared.session_id,
             behavior_type="test",
-            behavior_state={"value": 1},
+            behavior_state={},
+            delivery_bindings=(MemoryQueryBinding(
+                requester=prepared.source, session_id=prepared.session_id, scene=prepared.scene,
+            ),),
         )
-        transition = AgentTransition(
-            run=SimpleNamespace(run_id="run_1"),
-            step=AgentStepResult(next_state={"value": 2}, effects=()),
-        )
-        runtime = StubRuntime(transition)
-        dispatcher = StubDispatcher()
+        behavior = RecordingBehavior()
+        runtime = AgentRuntime({"test": behavior})
+        dispatcher = AgentDispatcher(runtime, {MemoryQueryEffect: MemoryDelivery("sena")})
+        runs = RunFlow(runtime, dispatcher)
         flow = RecordingFlow(request)
 
-        await RunFlow(runtime, dispatcher).handle_run_requested(flow)
+        await runs.handle_run_requested(flow)
 
-        self.assertEqual(runtime.requests, [request])
-        self.assertEqual(dispatcher.transitions, [transition])
+        self.assertEqual(behavior.observations, [AgentObservation(AgentObservationType.STARTED)])
+        self.assertEqual([event for event, _ in flow.emitted], ["memory.query.requested"] * 2)
+        preferences, plans = (payload for _, payload in flow.emitted)
+        self.assertEqual((preferences.query_text, plans.query_text), ("偏好", "计划"))
+        self.assertNotEqual(preferences.query_id, plans.query_id)
+
+        failure = MemoryQueryFailedEventData(
+            query_id=plans.query_id, memory_space_id="sena",
+            error=MemoryErrorInfo(code="query_failed", message="查询失败"),
+        )
+        failed_flow = RecordingFlow(failure)
+        await runs.handle_memory_query_failed(failed_flow)
+        self.assertEqual(failed_flow.emitted, [])
+        self.assertEqual(behavior.observations[1], AgentObservation(
+            kind=AgentObservationType.EXTERNAL_RESULT, payload=failure,
+            resolution_status="failed", request_key="plans",
+        ))
+
+        success = MemoryQueryResult(
+            query_id=preferences.query_id, memory_space_id="sena", user_id="user_1",
+            session_id=prepared.session_id, group_id="", memories=[],
+        )
+        result_flow = RecordingFlow(success)
+        await runs.handle_memory_query_result(result_flow)
+        self.assertEqual(behavior.observations[2], AgentObservation(
+            kind=AgentObservationType.EXTERNAL_RESULT, payload=success,
+            resolution_status="completed", request_key="preferences",
+        ))
+        (event, completed), = result_flow.emitted
+        self.assertEqual(event, "agent.run.completed")
+        self.assertEqual(completed.agent_run_id, request.run_id)
+
+        await runs.handle_memory_query_result(result_flow)
+        self.assertEqual(len(behavior.observations), 3)
+        self.assertEqual(len(result_flow.emitted), 1)
 
 
 if __name__ == "__main__":
