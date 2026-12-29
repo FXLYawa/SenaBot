@@ -2,3 +2,4 @@
 # These release lines support Python 3.13.
 pytest>=8.3
 pytest-asyncio>=0.24
+allure-pytest>=2.15,<3
